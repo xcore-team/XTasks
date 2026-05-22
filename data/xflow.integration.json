@@ -1,0 +1,138 @@
+{
+  "plugin": "task",
+  "display_name": "XTasks",
+  "description": "Enterprise task management plugin controllable from XFlow.",
+  "xflow_supported": true,
+  "ipc_actions": [
+    {
+      "name": "create",
+      "qualified_name": "task.create",
+      "description": "Créer une nouvelle tâche",
+      "input_schema": {
+        "data": {
+          "type": "object",
+          "required": true,
+          "properties": {
+            "title": { "type": "string", "required": true, "description": "Titre de la tâche (max 255)" },
+            "description": { "type": "string", "required": false, "description": "Description détaillée" },
+            "priority": { "type": "string", "required": false, "enum": ["low", "medium", "high", "critical"], "default": "medium" },
+            "due_date": { "type": "string(datetime)", "required": false },
+            "team_id": { "type": "string", "required": false },
+            "tags": { "type": "array(string)", "required": false },
+            "assignee_ids": { "type": "array(string)", "required": false }
+          }
+        },
+        "user_id": { "type": "string", "required": false, "description": "ID de l'utilisateur créateur" }
+      },
+      "output_schema": {
+        "data": {
+          "type": "object",
+          "properties": {
+            "id": { "type": "string(uuid)" },
+            "title": { "type": "string" },
+            "status": { "type": "string" },
+            "progress": { "type": "integer" },
+            "assignees": { "type": "array" }
+          }
+        }
+      }
+    },
+    {
+      "name": "get",
+      "qualified_name": "task.get",
+      "description": "Récupérer une tâche par son ID",
+      "input_schema": {
+        "task_id": { "type": "string(uuid)", "required": true },
+        "user_id": { "type": "string", "required": false }
+      },
+      "output_schema": {
+        "data": { "type": "object", "description": "Détails complets de la tâche (TaskOut)" }
+      }
+    },
+    {
+      "name": "change_status",
+      "qualified_name": "task.change_status",
+      "description": "Changer le statut d'une tâche (transitions contrôlées)",
+      "input_schema": {
+        "task_id": { "type": "string(uuid)", "required": true },
+        "status": { "type": "string", "required": true, "enum": ["todo", "progress", "review", "blocked", "done", "cancelled", "archived"] },
+        "user_id": { "type": "string", "required": false }
+      },
+      "output_schema": {
+        "data": { "type": "object", "description": "Tâche mise à jour" }
+      }
+    },
+    {
+      "name": "assign",
+      "qualified_name": "task.assign",
+      "description": "Assigner un ou plusieurs utilisateurs à une tâche",
+      "input_schema": {
+        "task_id": { "type": "string(uuid)", "required": true },
+        "user_ids": { "type": "array(string)", "required": true, "description": "Liste des UUIDs utilisateurs" },
+        "user_id": { "type": "string", "required": false }
+      },
+      "output_schema": {
+        "data": {
+          "type": "object",
+          "properties": {
+            "assigned": { "type": "array(string)", "description": "IDs nouvellement assignés" },
+            "skipped": { "type": "array(string)", "description": "IDs déjà assignés ou invalides" }
+          }
+        }
+      }
+    },
+    {
+      "name": "state",
+      "qualified_name": "task.state",
+      "description": "Récupérer les statistiques globales ou par utilisateur",
+      "input_schema": {
+        "user_id": { "type": "string", "required": false }
+      },
+      "output_schema": {
+        "data": {
+          "type": "object",
+          "properties": {
+            "open_tasks": { "type": "integer" },
+            "done_tasks": { "type": "integer" },
+            "overdue_tasks": { "type": "integer" },
+            "load_by_user": { "type": "object" }
+          }
+        }
+      }
+    },
+    {
+      "name": "archive",
+      "qualified_name": "task.archive",
+      "description": "Archiver une tâche",
+      "input_schema": {
+        "task_id": { "type": "string(uuid)", "required": true },
+        "user_id": { "type": "string", "required": false }
+      },
+      "output_schema": {
+        "data": { "type": "object" }
+      }
+    },
+    {
+      "name": "overdue",
+      "qualified_name": "task.overdue",
+      "description": "Déclencher manuellement la vérification des tâches en retard",
+      "input_schema": {},
+      "output_schema": {
+        "data": { "type": "object", "properties": { "msg": { "type": "string" } } }
+      }
+    }
+  ],
+  "events": {
+    "emits": [
+      "ext.notification.send",
+      "task.created",
+      "task.updated",
+      "task.assigned",
+      "task.completed",
+      "task.overdue",
+      "task.deleted",
+      "task.commented",
+      "task.status_changed"
+    ]
+  }
+}

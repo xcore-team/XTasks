@@ -1,0 +1,175 @@
+{
+  "plugin": "task",
+  "display_name": "XTasks",
+  "description": "Enterprise task management plugin controllable from XFlow.",
+  "xflow_supported": true,
+  "ipc_actions": [
+    {
+      "name": "task.create",
+      "description": "Créer une nouvelle tâche",
+      "input_schema": {
+        "data": {
+          "type": "dict",
+          "required": true
+        },
+        "user_id": {
+          "type": "string",
+          "required": false
+        }
+      },
+      "output_schema": {
+        "data": {
+          "type": "dict"
+        }
+      }
+    },
+    {
+      "name": "task.get",
+      "description": "Récupérer une tâche par ID",
+      "input_schema": {
+        "task_id": {
+          "type": "string",
+          "required": true
+        },
+        "users": {
+          "type": "dict",
+          "required": false
+        },
+        "user_id": {
+          "type": "string",
+          "required": false
+        }
+      },
+      "output_schema": {
+        "data": {
+          "type": "dict"
+        }
+      }
+    },
+    {
+      "name": "change_status",
+      "qualified_name": "task.change_status",
+      "description": "Changer le statut d'une tâche",
+      "input_schema": {
+        "task_id": {
+          "type": "string",
+          "required": true
+        },
+        "status": {
+          "type": "string",
+          "required": true
+        },
+        "user": {
+          "type": "dict",
+          "required": false
+        },
+        "user_id": {
+          "type": "string",
+          "required": false
+        }
+      },
+      "output_schema": {
+        "data": {
+          "type": "dict"
+        }
+      }
+    },
+    {
+      "name": "task.assign",
+      "description": "Assigner des utilisateurs à une tâche",
+      "input_schema": {
+        "task_id": {
+          "type": "string",
+          "required": true
+        },
+        "user_ids": {
+          "type": "array",
+          "required": true
+        },
+        "user": {
+          "type": "dict",
+          "required": false
+        },
+        "user_id": {
+          "type": "string",
+          "required": false
+        }
+      },
+      "output_schema": {
+        "assigned": {
+          "type": "array"
+        },
+        "skipped": {
+          "type": "array"
+        }
+      }
+    },
+    {
+      "name": "task.state",
+      "description": "Récupérer les statistiques du tableau de bord",
+      "input_schema": {
+        "user": {
+          "type": "dict",
+          "required": false
+        },
+        "user_id": {
+          "type": "string",
+          "required": false
+        }
+      },
+      "output_schema": {
+        "data": {
+          "type": "dict"
+        }
+      }
+    },
+    {
+      "name": "task.archive",
+      "description": "Archiver une tâche",
+      "input_schema": {
+        "task_id": {
+          "type": "string",
+          "required": true
+        },
+        "user": {
+          "type": "dict",
+          "required": false
+        },
+        "user_id": {
+          "type": "string",
+          "required": false
+        }
+      },
+      "output_schema": {
+        "data": {
+          "type": "dict"
+        }
+      }
+    },
+    {
+      "name": "task.overdue",
+      "description": "Vérifier et notifier les tâches en retard",
+      "input_schema": {},
+      "output_schema": {
+        "data": {
+          "type": "dict"
+        }
+      }
+    }
+  ],
+  "events": {
+    "emits": [
+      "ext.notification.send"
+    ],
+    "intended_domain_events": [
+      "task.created",
+      "task.updated",
+      "task.assigned",
+      "task.completed",
+      "task.overdue",
+      "task.deleted",
+      "task.commented",
+      "task.status_changed"
+    ]
+  }
+}

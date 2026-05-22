@@ -1,0 +1,5 @@
+fastapi
+pydantic>=2.0
+sqlalchemy>=2.0
+aiosqlite
+alembic
