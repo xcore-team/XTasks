@@ -1,24 +1,24 @@
-from .task import (
-    Base,
-    Task, 
-    TaskStatus, 
-    TaskPriority,
-    CommentType,
+from .base import ModelBase, TenantMixin
+from .enums import (
     ALLOWED_TRANSITIONS,
-    TaskAssignee,
-    TaskComment,
-    TaskHistory,
-    TaskTag
-    )
-
+    ActivityAction,
+    TaskPriority,
+    TaskStatus,
+    TaskType,
+)
+from .task import Task, TaskActivity, TaskAssignee, TaskComment, TaskWatcher
 
 __all__ = [
-    "TaskStatus",
-    "TaskPriority",
-    "CommentType",
-    "ALLOWED_TRANSITIONS",
+    "ModelBase",
+    "TenantMixin",
+    "Task",
     "TaskAssignee",
     "TaskComment",
-    "TaskHistory",
-    "TaskTag", "Task", "Base"
+    "TaskWatcher",
+    "TaskActivity",
+    "TaskStatus",
+    "TaskPriority",
+    "TaskType",
+    "ActivityAction",
+    "ALLOWED_TRANSITIONS",
 ]
