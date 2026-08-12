@@ -1,129 +1,147 @@
-"""
-main.py — Plugin XCore task_manager.
-
-Classe Plugin :
-  - hérite de TrustedBase (accès services, événements, cache)
-  - expose get_router() → routes FastAPI montées automatiquement par XCore
-  - implémente handle() pour les appels IPC internes
-  - gère le scheduler pour la détection overdue
-"""
+"""Plugin xcore — gestion des tâches (xtasks)."""
 
 from __future__ import annotations
 
 import logging
+
 from fastapi import APIRouter
+from xcore.kernel.events import Event
+from xcore.sdk import AutoDispatchMixin, TrustedBase, get_logger
 
-from xcore.sdk import TrustedBase, action, ok
-from .ipc import Ipc
-logger = logging.getLogger("xcore.plugin.task_manager")
+from .ipc import TaskIPCCommands
+from .models.base import ModelBase
+from .routes import build_router
+from .services.cron_service import TaskCronService
+
+logger = get_logger("xtasks.plugin")
 
 
-class Plugin(Ipc, TrustedBase):
+class Plugin(TaskIPCCommands, AutoDispatchMixin, TrustedBase):
     """
-    Plugin task_manager — gestion des tâches entreprise.
+    Plugin xtasks — gestion des tâches multi-tenant.
 
-    Services requis (injectés par XCore) :
-        db        → AsyncSQLAdapter  (BDD tâches)
-        cache     → CacheService     (invalidation / dashboard)
-        scheduler → SchedulerService (détection overdue)
+    Cycle de vie :
+      on_load  → DB, WS, tables, router, abonnements events
+      on_start → enregistrement des jobs cron
+      on_unload → nettoyage
+
+    IPC exposée :
+      xtasks.list          — liste paginée par tenant
+      xtasks.get           — détail d'une tâche
+      xtasks.create        — créer une tâche
+      xtasks.update_status — changer le statut (workflow validé)
     """
-
-    def __init__(self) -> None:
-        super().__init__()
-        self._service = None
-        self._router = None
 
     # ── Cycle de vie ──────────────────────────────────────────────────────────
 
     async def on_load(self) -> None:
-        """Initialisation : création des tables, services, scheduler."""
-        logger.info("[task_manager] Chargement...")
+        await super().on_load()
+        self._db = self.get_service("db")
+        self._ws = (
+            self.get_service("ext.websocket")
+            if self.ctx.has_service("ext.websocket")
+            else None
+        )
 
-        db    = self.get_service("db")
-        cache = self.get_service("cache")
+        await self._initialize_tables()
+        await self._declare_rbac()
+        self._router = build_router(self._db, self._ws, self.ctx.events)
+        await self._subscribe_events()
 
-        # 1. Création des tables (auto-migrate)
-        await self._create_tables(db)
+        logger.info("[xtasks] Plugin chargé")
 
-        # 2. Publisher d'événements
-        from .services import TaskEventPublisher
-        publisher = TaskEventPublisher(self.ctx.events)
-
-        # 3. Service métier
-        from .services import TaskService
-        self._service = TaskService(db, cache, publisher)
-
-        # 4. Router HTTP
-        from .routes import build_router
-        self._router = build_router(self._service)
-
-        # 5. Job scheduler — détection overdue toutes les heures
-        try:
-            scheduler = self.get_service("scheduler")
-            scheduler.add_job(
-                self._service.check_and_notify_overdue,
-                trigger="cron",
-                job_id="task_manager_overdue_check",
-                minute=0,          # toutes les heures
-                replace_existing=True,
+        scheduler = self.get_service("scheduler")
+        if scheduler:
+            cfg = self.ctx.config or {}
+            cron = TaskCronService(
+                db=self._db,
+                ws=self._ws,
+                events=self.ctx.events,
+                reminder_hours=cfg.get("due_soon_hours", 24),
+                stale_days=cfg.get("stale_days", 5),
             )
-            logger.info("[task_manager] Scheduler overdue enregistré")
-        except KeyError:
-            logger.warning("[task_manager] Scheduler non disponible — vérification overdue désactivée")
-
-        logger.info("[task_manager] ✅ Plugin prêt")
+            cron.register(scheduler)
+            logger.info("[xtasks] Jobs cron enregistrés")
+        else:
+            logger.warning(
+                "[xtasks] Scheduler non disponible — jobs cron désactivés"
+            )
 
     async def on_unload(self) -> None:
-        logger.info("[task_manager] Déchargement")
+        logger.info("[xtasks] Plugin déchargé")
+
+    # ── Router ────────────────────────────────────────────────────────────────
+
+    def get_router(self) -> APIRouter:
+        return self._router
+
+    # ── DB ────────────────────────────────────────────────────────────────────
+
+    async def _initialize_tables(self) -> None:
+        async with self._db.engine.begin() as conn:
+            await conn.run_sync(ModelBase.metadata.create_all)
+        logger.info("[xtasks] Tables initialisées")
+
+    async def _declare_rbac(self) -> None:
+        rbac = (self.ctx.config or {}).get("rbac") or {}
+        grants = rbac.get("grants") or []
+        if not grants:
+            return
         try:
-            scheduler = self.get_service("scheduler")
-            scheduler.remove_job("task_manager_overdue_check")
-        except Exception:
-            pass
+            await self.ctx.events.emit(
+                "rbac.declare",
+                {"plugin": "xtasks", "grants": grants},
+                source="xtasks",
+            )
+            logger.info(
+                "[xtasks] rbac.declare émis (%d grant(s))", len(grants)
+            )
+        except Exception as exc:
+            logger.warning("[xtasks] rbac.declare ignoré : %s", exc)
 
-    # ── Tables DB ─────────────────────────────────────────────────────────────
+    # ── Events ────────────────────────────────────────────────────────────────
 
-    async def _create_tables(self, db) -> None:
-        """Crée les tables si elles n'existent pas (dev/test).
-        En production, utiliser les migrations Alembic."""
-        try:
-            from .models import Base
-            async with db.engine.begin() as conn:
-                await conn.run_sync(Base.metadata.create_all)
-            logger.info("[task_manager] Tables vérifiées / créées")
-        except Exception as e:
-            logger.error(f"[task_manager] Erreur création tables : {e}")
-            raise
+    async def _subscribe_events(self) -> None:
+        """Abonnements aux events émis par d'autres plugins."""
 
-    # ── Intégration XFlow ─────────────────────────────────────────────────────
+        @self.ctx.events.on("xauth.tenant.deleted")
+        async def _on_tenant_deleted(event: Event) -> None:
+            """
+            Quand un tenant est supprimé, on archive immédiatement
+            toutes ses tâches pour garder une trace avant purge manuelle.
+            """
+            tenant_id = event.data.get("tenant_id")
+            if not tenant_id:
+                return
+            from .services.admin_service import SuperAdminService
 
-    @action("xflow.integration")
-    async def xflow_integration_ipc(self,payload:dict):
-        """Lit le contrat d'intégration depuis le fichier JSON."""
-        import json
-        from pathlib import Path
-        path = Path(__file__).parent.parent / "data" / "xflow_integration.json"
-        try:
-            with open(path, "r", encoding="utf-8") as f:
-                return ok(
-                    data=json.load(f)
+            svc = SuperAdminService(self._db, ws=self._ws, events=self.ctx.events)
+            result = await svc.archive_completed(
+                tenant_id,
+                actor_id="system",
+                older_than_days=0,
+            )
+            logger.info(
+                "[xtasks] tenant supprimé %s — %d tâche(s) archivées",
+                tenant_id,
+                result["archived"],
+            )
+
+        @self.ctx.events.on("xtasks.task.overdue")
+        async def _on_task_overdue(event: Event) -> None:
+            """Relaie l'alerte retard vers xpulse pour notification push."""
+            try:
+                await self.ctx.ipc.call(
+                    "xpulse",
+                    "xpulse.notify",
+                    {
+                        "type": "task_overdue",
+                        "tenant_id": event.data.get("tenant_id"),
+                        "recipients": event.data.get("assignee_ids", []),
+                        "data": event.data,
+                    },
                 )
-        except Exception as e:
-            logger.error(f"Erreur lecture xflow_integration.json: {e}")
-            return {"error": "integration_file_missing"}
+            except Exception:
+                # xpulse peut ne pas être chargé — non bloquant
+                pass
 
-    # ── Router HTTP ───────────────────────────────────────────────────────────
-
-    def get_router(self):
-        """
-        Retourne le router FastAPI.
-        Monté automatiquement par XCore sous /plugins/task_manager/tasks/
-        """
-        router = APIRouter()
-        router.include_router(self._router)
-
-        @router.get("/xflow/integration", tags=["task_manager", "xflow"])
-        async def xflow_integration():
-            return await self.xflow_integration_ipc()
-
-        return router

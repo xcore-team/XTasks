@@ -1,251 +1,541 @@
-"""
-repository.py — Repository Pattern pour le plugin task_manager.
-
-Toutes les requêtes SQL passent ici. Les services ne touchent jamais
-directement SQLAlchemy.
-"""
-
-from __future__ import annotations
+"""Repository principal pour les tâches."""
 
 from datetime import datetime, timezone
 from typing import Optional
 
-from sqlalchemy import and_, func, or_, select
+from sqlalchemy import and_, delete, func, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
 
-from ..models import (
-    ALLOWED_TRANSITIONS,
-    Task,
-    TaskAssignee,
-    TaskComment,
-    TaskHistory,
-    TaskStatus,
-)
-
-from .task_crud import TaskCruds
+from ..models.enums import TaskStatus
+from ..models.task import Task, TaskAssignee
+from ..schemas.task import TaskFilter
+from .base import BaseRepository
 
 
-class TaskNotFound(Exception):
-    pass
+class TaskRepository(BaseRepository[Task]):
+    def __init__(self) -> None:
+        super().__init__(Task)
 
+    # ── Lecture ──────────────────────────────────────────────────────────────
 
-class TransitionNotAllowed(Exception):
-    pass
-
-
-class TaskRepository(TaskCruds):
-    """Accès aux données pour les tâches."""
-    # ── Status ────────────────────────────────────────────────────────────────
-
-    async def change_status(
+    async def get_by_id_for_tenant(
         self,
         session: AsyncSession,
-        task_id: str,
-        new_status: TaskStatus,
-        user_id: str,
-    ) -> Task:
-        task = await self.get_by_id(session, task_id)
-        current = TaskStatus(task.status)
+        id: int,
+        tenant_id: str,
+        *,
+        load_relations: bool = False,
+    ) -> Optional[Task]:
+        """Récupère une tâche par id + tenant. Charge les relations si demandé."""
+        stmt = select(Task).where(Task.id == id).where(Task.tenant_id == tenant_id)
+        if load_relations:
+            stmt = stmt.options(
+                selectinload(Task.assignees),
+                selectinload(Task.comments),
+                selectinload(Task.watchers),
+                selectinload(Task.subtasks).selectinload(Task.assignees),
+            )
+        result = await session.execute(stmt)
+        return result.scalar_one_or_none()
 
-        allowed = ALLOWED_TRANSITIONS.get(current, [])
-        if new_status not in allowed:
-            raise TransitionNotAllowed(
-                f"Transition '{current.value}' → '{new_status.value}' non autorisée. "
-                f"Autorisées : {[s.value for s in allowed]}"
+    async def list_with_filters(
+        self,
+        session: AsyncSession,
+        tenant_id: str,
+        filters: TaskFilter,
+    ) -> tuple[list[Task], int]:
+        """
+        Liste paginée avec filtres complets.
+        Le filtre par assignee_id passe par un EXISTS sur task_assignees
+        pour supporter le multi-assignement.
+        """
+        base = (
+            select(Task)
+            .where(Task.tenant_id == tenant_id)
+            .options(selectinload(Task.assignees))
+        )
+
+        # ── Filtres texte ────────────────────────────────────────────────────
+        if filters.search:
+            pattern = f"%{filters.search}%"
+            base = base.where(
+                or_(
+                    Task.title.ilike(pattern),
+                    Task.description.ilike(pattern),
+                )
             )
 
-        old_status = task.status
-        task.status = new_status
-        task.updated_at = datetime.now(timezone.utc)
+        # ── Filtres enum ────────────────────────────────────────────────────
+        if filters.status:
+            base = base.where(Task.status == filters.status)
+        if filters.priority:
+            base = base.where(Task.priority == filters.priority)
+        if filters.type:
+            base = base.where(Task.type == filters.type)
+        if filters.category:
+            base = base.where(Task.category == filters.category)
 
-        if new_status == TaskStatus.DONE:
-            task.completed_at = datetime.now(timezone.utc)
-            task.progress = 100
+        # ── Filtres organisationnels ─────────────────────────────────────────
+        if filters.project_id:
+            base = base.where(Task.project_id == filters.project_id)
+        if filters.branch_id:
+            base = base.where(Task.branch_id == filters.branch_id)
+        if filters.related_module:
+            base = base.where(Task.related_module == filters.related_module)
+        if filters.parent_task_id is not None:
+            base = base.where(Task.parent_task_id == filters.parent_task_id)
 
-        session.add(TaskHistory(
-            task_id=task.id,
-            user_id=user_id,
-            event="status_changed",
-            description=f"Statut modifié : {old_status} → {new_status.value}",
-            old_value=old_status,
-            new_value=new_status.value,
-        ))
-        await session.flush()
-        return task
+        # ── Filtre assignor ─────────────────────────────────────────────────
+        if filters.assignor_id:
+            base = base.where(Task.assignor_id == filters.assignor_id)
 
-    # ── Assignations ──────────────────────────────────────────────────────────
+        # ── Filtre assignee (multi-assignement → EXISTS) ──────────────────
+        if filters.assignee_id:
+            exists_sub = (
+                select(TaskAssignee.id)
+                .where(TaskAssignee.task_id == Task.id)
+                .where(TaskAssignee.user_id == filters.assignee_id)
+                .exists()
+            )
+            base = base.where(exists_sub)
 
-    async def assign_users(
+        # ── Filtres temporels ────────────────────────────────────────────────
+        if filters.due_before:
+            base = base.where(Task.due_date <= filters.due_before)
+        if filters.due_after:
+            base = base.where(Task.due_date >= filters.due_after)
+        if filters.created_after:
+            base = base.where(Task.created_at >= filters.created_after)
+        if filters.created_before:
+            base = base.where(Task.created_at <= filters.created_before)
+
+        # ── Tâches en retard ─────────────────────────────────────────────────
+        if filters.overdue_only:
+            now = datetime.now(timezone.utc)
+            base = base.where(
+                and_(
+                    Task.due_date < now,
+                    Task.status.notin_([TaskStatus.COMPLETED, TaskStatus.CANCELLED]),
+                )
+            )
+
+        # ── Compte total (avant pagination) ─────────────────────────────────
+        count_stmt = select(func.count()).select_from(base.subquery())
+        total = (await session.execute(count_stmt)).scalar_one()
+
+        # ── Tri ──────────────────────────────────────────────────────────────
+        sort_col = getattr(Task, filters.sort_by, Task.created_at)
+        order = sort_col.asc() if filters.sort_order == "asc" else sort_col.desc()
+        base = base.order_by(order)
+
+        # ── Pagination ───────────────────────────────────────────────────────
+        offset = (filters.page - 1) * filters.per_page
+        base = base.offset(offset).limit(filters.per_page)
+
+        result = await session.execute(base)
+        return list(result.scalars().all()), total
+
+    async def get_subtasks(
         self,
         session: AsyncSession,
-        task_id: str,
-        user_ids: list[str],
-        assigned_by: str,
-    ) -> list[str]:
-        """Assigne des utilisateurs, ignore les doublons. Retourne les nouveaux."""
-        task = await self.get_by_id(session, task_id)
-        existing = {a.user_id for a in task.assignees}
-        added = []
-        for uid in user_ids:
-            if uid not in existing:
-                session.add(TaskAssignee(task_id=task_id, user_id=uid, assigned_by=assigned_by))
-                session.add(TaskHistory(
-                    task_id=task_id,
-                    user_id=assigned_by,
-                    event="user_assigned",
-                    description=f"Utilisateur {uid} assigné",
-                    new_value=uid,
-                ))
-                added.append(uid)
-        await session.flush()
-        return added
-
-    async def unassign_user(
-        self, session: AsyncSession, task_id: str, user_id: str, by: str
-    ) -> bool:
-        stmt = select(TaskAssignee).where(
-            TaskAssignee.task_id == task_id,
-            TaskAssignee.user_id == user_id,
+        parent_id: int,
+        tenant_id: str,
+    ) -> list[Task]:
+        """Retourne toutes les sous-tâches d'une tâche."""
+        result = await session.execute(
+            select(Task)
+            .where(Task.parent_task_id == parent_id)
+            .where(Task.tenant_id == tenant_id)
+            .options(selectinload(Task.assignees))
+            .order_by(Task.created_at)
         )
-        assignee = (await session.execute(stmt)).scalar_one_or_none()
-        if not assignee:
-            return False
-        await session.delete(assignee)
-        session.add(TaskHistory(
-            task_id=task_id,
-            user_id=by,
-            event="user_unassigned",
-            description=f"Utilisateur {user_id} retiré",
-            old_value=user_id,
-        ))
-        await session.flush()
-        return True
+        return list(result.scalars().all())
 
-    # ── Commentaires ──────────────────────────────────────────────────────────
-
-    async def add_comment(
+    async def get_overdue(
         self,
         session: AsyncSession,
-        task_id: str,
-        user_id: str,
-        content: str,
-        comment_type: str,
-    ) -> TaskComment:
-        await self.get_by_id(session, task_id)  # vérifie existence
-        comment = TaskComment(
-            task_id=task_id,
-            user_id=user_id,
-            content=content,
-            comment_type=comment_type,
-        )
-        session.add(comment)
-        session.add(TaskHistory(
-            task_id=task_id,
-            user_id=user_id,
-            event="comment_added",
-            description="Commentaire ajouté",
-        ))
-        await session.flush()
-        return comment
-
-    async def get_comments(
-        self, session: AsyncSession, task_id: str
-    ) -> list[TaskComment]:
-        await self.get_by_id(session, task_id)
-        stmt = (
-            select(TaskComment)
-            .where(TaskComment.task_id == task_id, TaskComment.is_deleted.is_(False))
-            .order_by(TaskComment.created_at.asc())
-        )
-        return list((await session.execute(stmt)).scalars().all())
-
-    # ── Historique ────────────────────────────────────────────────────────────
-
-    async def get_history(
-        self, session: AsyncSession, task_id: str
-    ) -> list[TaskHistory]:
-        stmt = (
-            select(TaskHistory)
-            .where(TaskHistory.task_id == task_id)
-            .order_by(TaskHistory.created_at.asc())
-        )
-        return list((await session.execute(stmt)).scalars().all())
-
-    # ── Statistiques ─────────────────────────────────────────────────────────
-
-    async def get_stats(
-        self,
-        session: AsyncSession,
-        team_id: Optional[str] = None,
-    ) -> dict:
-        base_cond = [Task.is_deleted.is_(False)]
-        if team_id:
-            base_cond.append(Task.team_id == team_id)
-
+        tenant_id: str,
+    ) -> list[Task]:
+        """Tâches actives dont la due_date est dépassée (pour sweep/notifs)."""
         now = datetime.now(timezone.utc)
-
-        async def count_where(*extra) -> int:
-            stmt = select(func.count()).select_from(Task).where(and_(*base_cond, *extra))
-            return (await session.execute(stmt)).scalar_one()
-
-        open_tasks = await count_where(
-            Task.status.notin_([TaskStatus.DONE, TaskStatus.CANCELLED, TaskStatus.ARCHIVED])
+        result = await session.execute(
+            select(Task)
+            .where(Task.tenant_id == tenant_id)
+            .where(Task.due_date < now)
+            .where(Task.status.notin_([TaskStatus.COMPLETED, TaskStatus.CANCELLED]))
+            .options(selectinload(Task.assignees))
+            .order_by(Task.due_date)
         )
-        done_tasks = await count_where(Task.status == TaskStatus.DONE)
-        overdue = await count_where(
-            Task.due_date < now,
-            Task.status.notin_([TaskStatus.DONE, TaskStatus.CANCELLED, TaskStatus.ARCHIVED]),
-        )
-        in_progress = await count_where(Task.status == TaskStatus.PROGRESS)
-        blocked = await count_where(Task.status == TaskStatus.BLOCKED)
+        return list(result.scalars().all())
 
-        # Temps moyen de clôture (en heures)
-        avg_stmt = (
-            select(func.avg(
-                func.julianday(Task.completed_at) - func.julianday(Task.created_at)
-            ) * 24)
-            .where(and_(*base_cond, Task.completed_at.isnot(None)))
-        )
-        avg_hours = (await session.execute(avg_stmt)).scalar_one()
+    # ── Assignés ─────────────────────────────────────────────────────────────
 
-        # Charge par utilisateur
-        load_stmt = (
-            select(TaskAssignee.user_id, func.count(Task.id))
-            .join(Task, Task.id == TaskAssignee.task_id)
-            .where(
-                and_(*base_cond),
-                Task.status.notin_([TaskStatus.DONE, TaskStatus.CANCELLED, TaskStatus.ARCHIVED]),
+    async def get_assignees(
+        self, session: AsyncSession, task_id: int
+    ) -> list[TaskAssignee]:
+        result = await session.execute(
+            select(TaskAssignee)
+            .where(TaskAssignee.task_id == task_id)
+            .order_by(TaskAssignee.created_at)
+        )
+        return list(result.scalars().all())
+
+    async def add_assignee(
+        self,
+        session: AsyncSession,
+        task_id: int,
+        user_id: str,
+        tenant_id: str,
+        role: Optional[str] = None,
+    ) -> TaskAssignee:
+        """Ajoute un assigné. Ignoré silencieusement si déjà présent."""
+        existing = (
+            await session.execute(
+                select(TaskAssignee)
+                .where(TaskAssignee.task_id == task_id)
+                .where(TaskAssignee.user_id == user_id)
             )
-            .group_by(TaskAssignee.user_id)
+        ).scalar_one_or_none()
+        if existing:
+            return existing
+        assignee = TaskAssignee(
+            task_id=task_id,
+            user_id=user_id,
+            tenant_id=tenant_id,
+            role=role,
         )
-        load_rows = (await session.execute(load_stmt)).all()
-        load_by_user = {row[0]: row[1] for row in load_rows}
+        session.add(assignee)
+        await session.flush()
+        await session.refresh(assignee)
+        return assignee
 
-        # Par priorité
-        prio_stmt = (
-            select(Task.priority, func.count())
-            .where(and_(*base_cond))
-            .group_by(Task.priority)
+    async def remove_assignee(
+        self,
+        session: AsyncSession,
+        task_id: int,
+        user_id: str,
+    ) -> bool:
+        """Retire un assigné. Retourne True si supprimé, False si absent."""
+        result = await session.execute(
+            delete(TaskAssignee)
+            .where(TaskAssignee.task_id == task_id)
+            .where(TaskAssignee.user_id == user_id)
         )
-        prio_rows = (await session.execute(prio_stmt)).all()
+        await session.flush()
+        return result.rowcount > 0
 
-        # Par statut
-        status_stmt = (
-            select(Task.status, func.count())
-            .where(and_(*base_cond))
+    async def replace_assignees(
+        self,
+        session: AsyncSession,
+        task_id: int,
+        tenant_id: str,
+        assignees: list[dict],
+    ) -> list[TaskAssignee]:
+        """
+        Remplace la liste complète des assignés.
+        assignees = [{"user_id": str, "role": str | None}, ...]
+        """
+        await session.execute(
+            delete(TaskAssignee).where(TaskAssignee.task_id == task_id)
+        )
+        await session.flush()
+        new_assignees = [
+            TaskAssignee(
+                task_id=task_id,
+                user_id=a["user_id"],
+                tenant_id=tenant_id,
+                role=a.get("role"),
+            )
+            for a in assignees
+        ]
+        session.add_all(new_assignees)
+        await session.flush()
+        for a in new_assignees:
+            await session.refresh(a)
+        return new_assignees
+
+    # ── Agrégats (dashboard) ─────────────────────────────────────────────────
+
+    async def count_by_status(
+        self, session: AsyncSession, tenant_id: str
+    ) -> dict[str, int]:
+        """Nombre de tâches par statut pour un tenant."""
+        result = await session.execute(
+            select(Task.status, func.count().label("n"))
+            .where(Task.tenant_id == tenant_id)
             .group_by(Task.status)
         )
-        status_rows = (await session.execute(status_stmt)).all()
+        return {row.status: row.n for row in result.all()}
 
+    async def count_by_priority(
+        self, session: AsyncSession, tenant_id: str
+    ) -> dict[str, int]:
+        """Nombre de tâches actives par priorité."""
+        result = await session.execute(
+            select(Task.priority, func.count().label("n"))
+            .where(Task.tenant_id == tenant_id)
+            .where(Task.status.notin_([TaskStatus.COMPLETED, TaskStatus.CANCELLED]))
+            .group_by(Task.priority)
+        )
+        return {row.priority: row.n for row in result.all()}
+
+    async def count_by_project(
+        self, session: AsyncSession, tenant_id: str
+    ) -> dict[str, int]:
+        """Nombre de tâches actives par project_id."""
+        result = await session.execute(
+            select(Task.project_id, func.count().label("n"))
+            .where(Task.tenant_id == tenant_id)
+            .where(Task.project_id.isnot(None))
+            .where(Task.status.notin_([TaskStatus.COMPLETED, TaskStatus.CANCELLED]))
+            .group_by(Task.project_id)
+        )
+        return {row.project_id: row.n for row in result.all()}
+
+    async def time_stats(self, session: AsyncSession, tenant_id: str) -> dict:
+        """Statistiques temps (estimé, passé, progression moyenne)."""
+        result = await session.execute(
+            select(
+                func.coalesce(func.sum(Task.estimated_hours), 0).label(
+                    "total_estimated"
+                ),
+                func.coalesce(func.sum(Task.spent_hours), 0).label("total_spent"),
+                func.coalesce(func.avg(Task.progress), 0).label("avg_progress"),
+            ).where(Task.tenant_id == tenant_id)
+        )
+        row = result.one()
         return {
-            "open_tasks": open_tasks,
-            "done_tasks": done_tasks,
-            "overdue_tasks": overdue,
-            "in_progress_tasks": in_progress,
-            "blocked_tasks": blocked,
-            "avg_completion_time_hours": round(avg_hours, 2) if avg_hours else None,
-            "load_by_user": load_by_user,
-            "tasks_by_priority": {r[0]: r[1] for r in prio_rows},
-            "tasks_by_status": {r[0]: r[1] for r in status_rows},
+            "total_estimated_hours": float(row.total_estimated),
+            "total_spent_hours": float(row.total_spent),
+            "avg_progress": float(row.avg_progress),
         }
+
+    async def completed_this_month(self, session: AsyncSession, tenant_id: str) -> int:
+        """Tâches complétées dans les 30 derniers jours."""
+        from datetime import timedelta
+
+        since = datetime.now(timezone.utc) - timedelta(days=30)
+        result = await session.execute(
+            select(func.count())
+            .select_from(Task)
+            .where(Task.tenant_id == tenant_id)
+            .where(Task.status == TaskStatus.COMPLETED)
+            .where(Task.completed_date >= since)
+        )
+        return result.scalar_one()
+
+    async def cancelled_this_month(self, session: AsyncSession, tenant_id: str) -> int:
+        """Tâches annulées dans les 30 derniers jours (basé sur updated_at,
+        `Task` n'a pas de colonne dédiée à la date d'annulation)."""
+        from datetime import timedelta
+
+        since = datetime.now(timezone.utc) - timedelta(days=30)
+        result = await session.execute(
+            select(func.count())
+            .select_from(Task)
+            .where(Task.tenant_id == tenant_id)
+            .where(Task.status == TaskStatus.CANCELLED)
+            .where(Task.updated_at >= since)
+        )
+        return result.scalar_one()
+
+    async def on_time_completion_rate(
+        self, session: AsyncSession, tenant_id: str
+    ) -> float:
+        """
+        Taux de complétion dans les délais sur les 30 derniers jours.
+        = tâches complétées avant due_date / total complétées avec due_date.
+        """
+        from datetime import timedelta
+
+        since = datetime.now(timezone.utc) - timedelta(days=30)
+        total_result = await session.execute(
+            select(func.count())
+            .select_from(Task)
+            .where(Task.tenant_id == tenant_id)
+            .where(Task.status == TaskStatus.COMPLETED)
+            .where(Task.completed_date >= since)
+            .where(Task.due_date.isnot(None))
+        )
+        total = total_result.scalar_one()
+        if total == 0:
+            return 1.0
+
+        on_time_result = await session.execute(
+            select(func.count())
+            .select_from(Task)
+            .where(Task.tenant_id == tenant_id)
+            .where(Task.status == TaskStatus.COMPLETED)
+            .where(Task.completed_date >= since)
+            .where(Task.due_date.isnot(None))
+            .where(Task.completed_date <= Task.due_date)
+        )
+        on_time = on_time_result.scalar_one()
+        return round(on_time / total, 4)
+
+    async def workload_by_assignee(
+        self,
+        session: AsyncSession,
+        tenant_id: str,
+        *,
+        limit: int = 10,
+    ) -> list[dict]:
+        """
+        Charge de travail par assigné (tâches actives).
+        Retourne les `limit` utilisateurs les plus chargés.
+        """
+        now = datetime.now(timezone.utc)
+        from datetime import timedelta
+
+        since = now - timedelta(days=30)
+
+        # Tâches actives par user
+        active_sub = (
+            select(
+                TaskAssignee.user_id,
+                func.count().label("active_tasks"),
+            )
+            .join(Task, Task.id == TaskAssignee.task_id)
+            .where(TaskAssignee.tenant_id == tenant_id)
+            .where(Task.status.notin_([TaskStatus.COMPLETED, TaskStatus.CANCELLED]))
+            .group_by(TaskAssignee.user_id)
+            .order_by(func.count().desc())
+            .limit(limit)
+            .subquery()
+        )
+
+        result = await session.execute(select(active_sub))
+        rows = result.all()
+
+        workload = []
+        for row in rows:
+            # Tâches en retard
+            overdue = await session.execute(
+                select(func.count())
+                .select_from(TaskAssignee)
+                .join(Task, Task.id == TaskAssignee.task_id)
+                .where(TaskAssignee.user_id == row.user_id)
+                .where(TaskAssignee.tenant_id == tenant_id)
+                .where(Task.due_date < now)
+                .where(Task.status.notin_([TaskStatus.COMPLETED, TaskStatus.CANCELLED]))
+            )
+            # Complétées ce mois
+            completed = await session.execute(
+                select(func.count())
+                .select_from(TaskAssignee)
+                .join(Task, Task.id == TaskAssignee.task_id)
+                .where(TaskAssignee.user_id == row.user_id)
+                .where(TaskAssignee.tenant_id == tenant_id)
+                .where(Task.status == TaskStatus.COMPLETED)
+                .where(Task.completed_date >= since)
+            )
+            workload.append(
+                {
+                    "user_id": row.user_id,
+                    "active_tasks": row.active_tasks,
+                    "overdue_tasks": overdue.scalar_one(),
+                    "completed_this_month": completed.scalar_one(),
+                }
+            )
+        return workload
+
+    # ── Méthodes pour le service cron ────────────────────────────────────────
+
+    async def get_all_overdue(self, session: AsyncSession) -> list[Task]:
+        """Toutes les tâches en retard, tous tenants confondus."""
+        now = datetime.now(timezone.utc)
+        result = await session.execute(
+            select(Task)
+            .where(Task.due_date < now)
+            .where(Task.status.notin_([TaskStatus.COMPLETED, TaskStatus.CANCELLED]))
+            .options(selectinload(Task.assignees))
+            .order_by(Task.due_date)
+        )
+        return list(result.scalars().all())
+
+    async def get_due_between(
+        self,
+        session: AsyncSession,
+        after: datetime,
+        before: datetime,
+    ) -> list[Task]:
+        """Tâches actives dont la due_date tombe dans [after, before]."""
+        result = await session.execute(
+            select(Task)
+            .where(Task.due_date >= after)
+            .where(Task.due_date <= before)
+            .where(Task.status.notin_([TaskStatus.COMPLETED, TaskStatus.CANCELLED]))
+            .options(selectinload(Task.assignees))
+            .order_by(Task.due_date)
+        )
+        return list(result.scalars().all())
+
+    async def get_stale(
+        self,
+        session: AsyncSession,
+        inactive_since: datetime,
+    ) -> list[Task]:
+        """
+        Tâches IN_PROGRESS ou BLOCKED sans aucune activité depuis
+        `inactive_since`. Utilise updated_at comme proxy d'activité.
+        """
+        result = await session.execute(
+            select(Task)
+            .where(Task.status.in_([TaskStatus.IN_PROGRESS, TaskStatus.BLOCKED]))
+            .where(Task.updated_at < inactive_since)
+            .options(selectinload(Task.assignees))
+            .order_by(Task.updated_at)
+        )
+        return list(result.scalars().all())
+
+    async def get_active_tenants(self, session: AsyncSession) -> list[str]:
+        """Liste des tenant_id ayant au moins une tâche active."""
+        result = await session.execute(
+            select(Task.tenant_id)
+            .where(Task.status.notin_([TaskStatus.COMPLETED, TaskStatus.CANCELLED]))
+            .distinct()
+        )
+        return [row[0] for row in result.all()]
+
+    async def count_overdue(self, session: AsyncSession, tenant_id: str) -> int:
+        """Nombre de tâches en retard pour un tenant."""
+        now = datetime.now(timezone.utc)
+        result = await session.execute(
+            select(func.count())
+            .select_from(Task)
+            .where(Task.tenant_id == tenant_id)
+            .where(Task.due_date < now)
+            .where(Task.status.notin_([TaskStatus.COMPLETED, TaskStatus.CANCELLED]))
+        )
+        return result.scalar_one()
+
+    async def count_by_status_for_tenant(
+        self,
+        session: AsyncSession,
+        tenant_id: str,
+        status: str,
+    ) -> int:
+        result = await session.execute(
+            select(func.count())
+            .select_from(Task)
+            .where(Task.tenant_id == tenant_id)
+            .where(Task.status == status)
+        )
+        return result.scalar_one()
+
+    async def count_completed_since(
+        self,
+        session: AsyncSession,
+        tenant_id: str,
+        since: datetime,
+    ) -> int:
+        """Tâches complétées depuis `since` pour un tenant."""
+        result = await session.execute(
+            select(func.count())
+            .select_from(Task)
+            .where(Task.tenant_id == tenant_id)
+            .where(Task.status == TaskStatus.COMPLETED)
+            .where(Task.completed_date >= since)
+        )
+        return result.scalar_one()
