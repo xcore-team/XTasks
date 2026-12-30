@@ -1,10 +1,10 @@
-name: "xauth"
-description: "Plugin d'authentification enterprise — multi-tenant, RBAC, audit log, invitations, MFA TOTP, JWT RS256, OAuth."
+name: "xtasks"
+description: "Gestion des tâches multi-tenant — workflow de statut, commentaires, journal d'activité, dashboard."
 author: "Xcore team"
 email: "contact@xcorehub.dev"
-github: "https://github.com/xcore-team/xauth"
+github: "https://github.com/xcore-team/XTasks"
 license: "MIT"
-version: "1.0.0"
+version: "0.1.0"
 
 contributors:
   - name: "Eliezer Traore"
@@ -12,11 +12,9 @@ contributors:
     github: "traoreera"
     email: "traoreera@gmail.com"
     areas:
-      - authentication
-      - oauth
-      - rbac
-      - mfa
-      - audit
+      - tasks
+      - workflow
+      - dashboard
 
   - name: "Xcore"
     role: "Organisation"

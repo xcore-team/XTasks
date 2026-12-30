@@ -5,7 +5,7 @@ xcore passe la connexion active via context.config.attributes["connection"]
 (mode online). Le mode offline utilise sqlalchemy.url depuis alembic.ini.
 """
 
-from alembics import context
+from alembic import context
 
 from src.models.base import ModelBase
 # Import explicite pour que Alembic détecte toutes les tables
